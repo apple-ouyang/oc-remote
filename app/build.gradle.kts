@@ -1,6 +1,9 @@
 import java.io.FileInputStream
 import java.util.Properties
 
+val appVersionCode = 20
+val appVersionName = "1.6.7"
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -18,8 +21,8 @@ android {
         applicationId = "dev.minios.ocremote"
         minSdk = 26
         targetSdk = 34
-        versionCode = 19
-        versionName = "1.6.6"
+        versionCode = appVersionCode
+        versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -77,6 +80,22 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+    }
+}
+
+tasks.register("printVersionName") {
+    group = "help"
+    description = "Prints the Android version name for CI workflows."
+    doLast {
+        println(appVersionName)
+    }
+}
+
+tasks.register("printVersionCode") {
+    group = "help"
+    description = "Prints the Android version code for CI workflows."
+    doLast {
+        println(appVersionCode)
     }
 }
 
