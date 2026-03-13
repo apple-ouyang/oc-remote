@@ -208,10 +208,26 @@ class ChatViewModel @Inject constructor(
     /** Whether a "load older" request is in flight. */
     private val _isLoadingOlder = MutableStateFlow(false)
 
-    val uiState: StateFlow<ChatUiState> = combine(
+    private val sessionDerivedState: StateFlow<SessionDerivedState> = combine(
         eventReducer.sessions,
         eventReducer.messages,
         eventReducer.parts,
+        _isLoading
+    ) { sessions, allMessages, allParts, loading ->
+        buildSessionDerivedState(
+            session = sessions.find { it.id == sessionId },
+            sessionMessages = allMessages[sessionId].orEmpty(),
+            allParts = allParts,
+            loading = loading
+        )
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        SessionDerivedState()
+    )
+
+    val uiState: StateFlow<ChatUiState> = combine(
+        sessionDerivedState,
         eventReducer.sessionStatuses,
         eventReducer.permissions,
         eventReducer.questions,
@@ -230,57 +246,27 @@ class ChatViewModel @Inject constructor(
         _hasOlderMessages,
         _isLoadingOlder
     ) { args ->
+        val sessionState = args[0] as SessionDerivedState
+        val statuses = args[1] as Map<String, SessionStatus>
+        val permissions = args[2] as Map<String, List<SseEvent.PermissionAsked>>
+        val questions = args[3] as Map<String, List<SseEvent.QuestionAsked>>
+        val loading = args[4] as Boolean
+        val error = args[5] as String?
+        val sending = args[6] as Boolean
+        val selProviderId = args[7] as String?
+        val selModelId = args[8] as String?
+        val allProviders = args[9] as List<ProviderInfo>
+        val providers = args[10] as List<ProviderInfo>
+        val defaultModels = args[11] as Map<String, String>
+        val agents = args[12] as List<AgentInfo>
         @Suppress("UNCHECKED_CAST")
-        val allSessions = args[0] as List<Session>
-        val allMessages = args[1] as Map<String, List<Message>>
-        val allParts = args[2] as Map<String, List<Part>>
-        val statuses = args[3] as Map<String, SessionStatus>
-        val permissions = args[4] as Map<String, List<SseEvent.PermissionAsked>>
-        val questions = args[5] as Map<String, List<SseEvent.QuestionAsked>>
-        val loading = args[6] as Boolean
-        val error = args[7] as String?
-        val sending = args[8] as Boolean
-        val selProviderId = args[9] as String?
-        val selModelId = args[10] as String?
-        val allProviders = args[11] as List<ProviderInfo>
-        val providers = args[12] as List<ProviderInfo>
-        val defaultModels = args[13] as Map<String, String>
-        val agents = args[14] as List<AgentInfo>
-        @Suppress("UNCHECKED_CAST")
-        val agentSelection = args[15] as Pair<String, Boolean>
+        val agentSelection = args[13] as Pair<String, Boolean>
         val selectedAgent = agentSelection.first
         val isAgentExplicitlySelected = agentSelection.second
-        val selectedVariant = args[16] as String?
-        val commands = args[17] as List<CommandInfo>
-        val hasOlderMessages = args[18] as Boolean
-        val isLoadingOlder = args[19] as Boolean
-
-        val session = allSessions.find { it.id == sessionId }
-        val sessionMessages = allMessages[sessionId] ?: emptyList()
-        val revertState = session?.revert
-
-        // While the REST call is still loading, suppress SSE-only messages to prevent
-        // showing a flash of partial data (e.g., 1-2 messages from SSE when opening via
-        // notification deep-link before the full history arrives).
-        val hasUserMessage = sessionMessages.any { it is Message.User }
-        val shouldSuppressPartialData = loading && sessionMessages.size < 3 && !hasUserMessage
-        val chatMessages = if (shouldSuppressPartialData) {
-            emptyList()
-        } else {
-            val sorted = sessionMessages.sortedBy { it.time.created }
-            // Filter out reverted messages (at or after revert point)
-            val visible = if (revertState != null) {
-                sorted.filter { it.id < revertState.messageId }
-            } else {
-                sorted
-            }
-            suppressRepeatedPatchCards(visible.map { msg ->
-                ChatMessage(
-                    message = msg,
-                    parts = allParts[msg.id] ?: emptyList()
-                )
-            })
-        }
+        val selectedVariant = args[14] as String?
+        val commands = args[15] as List<CommandInfo>
+        val hasOlderMessages = args[16] as Boolean
+        val isLoadingOlder = args[17] as Boolean
 
         // Resolve model: explicit selection > last user message's model > provider default
         var effectiveProviderId = selProviderId
@@ -288,27 +274,19 @@ class ChatViewModel @Inject constructor(
 
         // If no explicit selection, try to resolve from history
         if (!isModelExplicitlySelected) {
-             val lastUserWithModel = sessionMessages
-                .filterIsInstance<Message.User>()
-                .lastOrNull { it.model != null }
-             if (lastUserWithModel?.model != null) {
-                 effectiveProviderId = lastUserWithModel.model.providerId
-                 effectiveModelId = lastUserWithModel.model.modelId
-             } else if (effectiveModelId == null && defaultModels.isNotEmpty()) {
-                 // Fallback to default if nothing in history and nothing selected
-                 val entry = defaultModels.entries.first()
-                 effectiveProviderId = entry.key
-                 effectiveModelId = entry.value
-             }
+            if (sessionState.lastUserModel != null) {
+                effectiveProviderId = sessionState.lastUserModel.providerId
+                effectiveModelId = sessionState.lastUserModel.modelId
+            } else if (effectiveModelId == null && defaultModels.isNotEmpty()) {
+                val entry = defaultModels.entries.first()
+                effectiveProviderId = entry.key
+                effectiveModelId = entry.value
+            }
         }
 
         // Resolve agent from last user message if not explicitly changed
         val effectiveAgent = if (!isAgentExplicitlySelected) {
-            val lastUserAgent = sessionMessages
-                .filterIsInstance<Message.User>()
-                .lastOrNull { it.agent != null }
-                ?.agent
-            lastUserAgent ?: selectedAgent
+            sessionState.lastUserAgent ?: selectedAgent
         } else {
             selectedAgent
         }
@@ -317,17 +295,6 @@ class ChatViewModel @Inject constructor(
         if (effectiveAgent != selectedAgent && !isAgentExplicitlySelected) {
             _selectedAgent.value = effectiveAgent to false
         }
-
-        // Compute cost/token totals from assistant messages
-        val assistantMessages = sessionMessages.filterIsInstance<Message.Assistant>()
-        val totalCost = assistantMessages.sumOf { it.cost ?: 0.0 }
-        val totalInputTokens = assistantMessages.sumOf { it.tokens?.input ?: 0 }
-        val totalOutputTokens = assistantMessages.sumOf { it.tokens?.output ?: 0 }
-        // Context usage: total tokens from the last assistant message with output > 0
-        val lastWithOutput = assistantMessages.lastOrNull { (it.tokens?.output ?: 0) > 0 }
-        val lastContextTokens = lastWithOutput?.tokens?.let { t ->
-            t.input + t.output + t.reasoning + t.cache.read + t.cache.write
-        } ?: 0
 
         // Resolve available variants for the currently selected model.
         // If selected model is no longer visible (filtered out), fall back to first visible model.
@@ -347,10 +314,10 @@ class ChatViewModel @Inject constructor(
         val availableVariants = currentModel?.variants?.keys?.toList()?.sorted() ?: emptyList()
 
         ChatUiState(
-            sessionTitle = session?.title ?: "Chat",
+            sessionTitle = sessionState.sessionTitle,
             serverName = serverName,
-            messages = chatMessages,
-            revert = revertState,
+            messages = sessionState.chatMessages,
+            revert = sessionState.revert,
             sessionStatus = statuses[sessionId] ?: SessionStatus.Idle,
             pendingPermissions = permissions[sessionId] ?: emptyList(),
             pendingQuestions = questions[sessionId] ?: emptyList(),
@@ -362,9 +329,9 @@ class ChatViewModel @Inject constructor(
             defaultModels = defaultModels,
             selectedProviderId = effectiveProviderId,
             selectedModelId = effectiveModelId,
-            totalCost = totalCost,
-            totalInputTokens = totalInputTokens,
-            totalOutputTokens = totalOutputTokens,
+            totalCost = sessionState.totalCost,
+            totalInputTokens = sessionState.totalInputTokens,
+            totalOutputTokens = sessionState.totalOutputTokens,
             agents = agents.filter { it.mode != "subagent" && !it.hidden },
             selectedAgent = effectiveAgent,
             variantNames = availableVariants,
@@ -372,9 +339,9 @@ class ChatViewModel @Inject constructor(
             commands = commands,
             hasOlderMessages = hasOlderMessages,
             isLoadingOlder = isLoadingOlder,
-            shareUrl = session?.share?.url,
+            shareUrl = sessionState.shareUrl,
             contextWindow = currentModel?.limit?.context ?: 0,
-            lastContextTokens = lastContextTokens
+            lastContextTokens = sessionState.lastContextTokens
         )
     }.stateIn(
         viewModelScope,
